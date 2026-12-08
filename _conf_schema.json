@@ -1,0 +1,58 @@
+{
+  "mslx_base_url": {
+    "description": "MSLX 面板地址",
+    "type": "string",
+    "hint": "MSLX 守护进程的访问地址，例如 http://192.168.1.10:36090（与浏览器访问面板的地址一致）。桥接子节点时填写该子节点的地址。",
+    "obvious_hint": true,
+    "default": ""
+  },
+  "bridge_token": {
+    "description": "桥接令牌",
+    "type": "string",
+    "secret": true,
+    "hint": "在 MSLX 面板「AstrBot 联动」插件设置页查看/复制。两端必须一致。",
+    "obvious_hint": true,
+    "default": ""
+  },
+  "request_timeout": {
+    "description": "API 请求超时（秒）",
+    "type": "int",
+    "hint": "对 MSLX 桥接 API 的单次请求超时时间。",
+    "default": 30,
+    "slider": { "min": 5, "max": 120, "step": 5 }
+  },
+  "admin_ids": {
+    "description": "管理员用户 ID 列表",
+    "type": "list",
+    "hint": "可以执行开服/关服/重启/控制台指令/创建实例等危险操作的用户。留空表示所有人都可以执行（自用场景）；填写后仅列表内用户可执行。",
+    "default": [],
+    "_special": "sender_id"
+  },
+  "allowed_sessions": {
+    "description": "允许使用本插件的会话",
+    "type": "list",
+    "hint": "会话白名单（unified_msg_origin）。留空表示所有会话都可以查询与操作。",
+    "default": [],
+    "_special": "umo"
+  },
+  "enable_event_push": {
+    "description": "启用实例事件推送",
+    "type": "bool",
+    "hint": "开启后，MSLX 侧实例的启动/停止/崩溃事件会自动推送到目标会话。",
+    "default": false
+  },
+  "push_targets": {
+    "description": "事件推送目标会话",
+    "type": "list",
+    "hint": "接收事件推送的会话列表。",
+    "default": [],
+    "_special": "umo"
+  },
+  "poll_interval_seconds": {
+    "description": "事件轮询间隔（秒）",
+    "type": "int",
+    "hint": "轮询 MSLX 事件流的间隔。",
+    "default": 60,
+    "slider": { "min": 30, "max": 600, "step": 10 }
+  }
+}

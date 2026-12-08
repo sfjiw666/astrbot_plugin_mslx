@@ -1,0 +1,6 @@
+name: astrbot_plugin_mslx
+display_name: MSLX 开服器联动
+desc: 与 MSLX 开服器联动：在聊天中用自然语言或指令远程开关服务器、查询状态与玩家、发送控制台指令、创建实例，并可接收开服器事件推送。
+version: v1.0.0
+author: sfjiw
+repo: https://github.com/sfjiw666/mc_astrbot_mslx
