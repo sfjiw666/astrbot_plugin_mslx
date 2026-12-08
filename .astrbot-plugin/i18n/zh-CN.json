@@ -1,0 +1,8 @@
+{
+  "views": {
+    "dashboard": {
+      "title": "MSLX 服务器管理",
+      "description": "在 WebUI 中管理 MSLX 服务器：查看连接状态与实例列表，启动/停止/重启实例，查看控制台日志与发送指令。"
+    }
+  }
+}

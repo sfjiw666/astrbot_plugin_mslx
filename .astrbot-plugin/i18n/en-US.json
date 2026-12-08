@@ -1,0 +1,8 @@
+{
+  "views": {
+    "dashboard": {
+      "title": "MSLX Server Manager",
+      "description": "Manage MSLX servers from the WebUI: view connection status and instances, start/stop/restart instances, read console logs and send commands."
+    }
+  }
+}

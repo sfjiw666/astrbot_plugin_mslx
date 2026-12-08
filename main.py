@@ -11,6 +11,7 @@ import asyncio
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, MessageEventResult, filter
 from astrbot.api.star import Context, Star, register
+from astrbot.api.web import error_response, json_response, request
 
 from .mslx_client import (
     BridgeError,
@@ -21,6 +22,8 @@ from .mslx_client import (
     format_servers,
     resolve_server,
 )
+
+PLUGIN_NAME = "astrbot_plugin_mslx"
 
 HELP_TEXT = """🤖 MSLX 开服器联动（astrbot_plugin_mslx）
 
@@ -52,6 +55,155 @@ class MslxPlugin(Star):
         )
         self._push_task: asyncio.Task | None = None
         self._push_warned = False
+        self._register_web_apis()
+
+    # ==================== WebUI 可视化视图后端 API ====================
+
+    def _register_web_apis(self):
+        """注册插件可视化视图的后端 API（需要支持该特性的 AstrBot 版本）。"""
+        reg = getattr(self.context, "register_web_api", None)
+        if not callable(reg):
+            logger.warning("[mslx] 当前 AstrBot 版本不支持插件可视化视图，WebUI 功能未注册")
+            return
+        p = f"/{PLUGIN_NAME}"
+        reg(f"{p}/status", self.api_status, ["GET"], "桥接连接状态与宿主概览")
+        reg(f"{p}/servers", self.api_servers, ["GET"], "实例列表")
+        reg(f"{p}/servers/<server_id>", self.api_server_detail, ["GET"], "实例详情")
+        reg(f"{p}/servers/<server_id>/start", self.api_server_start, ["POST"], "启动实例")
+        reg(f"{p}/servers/<server_id>/stop", self.api_server_stop, ["POST"], "停止实例")
+        reg(f"{p}/servers/<server_id>/restart", self.api_server_restart, ["POST"], "重启实例")
+        reg(f"{p}/servers/<server_id>/kill", self.api_server_kill, ["POST"], "强制终止实例")
+        reg(f"{p}/servers/<server_id>/logs", self.api_server_logs, ["GET"], "控制台日志")
+        reg(f"{p}/servers/<server_id>/command", self.api_server_command, ["POST"], "发送控制台指令")
+        reg(f"{p}/events", self.api_events, ["GET"], "最近实例事件")
+        logger.info("[mslx] WebUI 可视化视图 API 已注册")
+
+    def _api_fail(self, e: Exception):
+        if isinstance(e, BridgeError):
+            code = e.status if 400 <= e.status < 600 else 502
+            return error_response(str(e), status_code=code)
+        logger.error(f"[mslx] WebUI 接口异常: {e}")
+        return error_response(f"操作失败：{e}", status_code=500)
+
+    async def api_status(self):
+        try:
+            base_url = str(self.config.get("mslx_base_url", "")).strip()
+            token_set = bool(str(self.config.get("bridge_token", "")).strip())
+            data = {
+                "configured": bool(base_url and token_set),
+                "base_url": base_url,
+                "token_set": token_set,
+                "event_push": bool(self.config.get("enable_event_push", False)),
+                "push_targets": len(self.config.get("push_targets") or []),
+                "admin_ids": len(self.config.get("admin_ids") or []),
+            }
+            if data["configured"]:
+                try:
+                    ping = await self._client.ping()
+                    data["bridge"] = {"ok": True, "pluginVersion": ping.get("pluginVersion"),
+                                      "nodeMode": ping.get("nodeMode")}
+                    host = await self._client.host()
+                    data["host"] = {
+                        "totalInstances": host.get("totalInstances", 0),
+                        "runningInstances": host.get("runningInstances", 0),
+                        "startingInstances": host.get("startingInstances", 0),
+                    }
+                except BridgeError as e:
+                    data["bridge"] = {"ok": False, "error": str(e)}
+            else:
+                data["bridge"] = {"ok": False, "error": "尚未配置面板地址或桥接令牌"}
+            return json_response(data)
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def api_servers(self):
+        try:
+            servers = await self._client.list_servers()
+            return json_response({"servers": servers})
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def api_server_detail(self, server_id: str):
+        try:
+            detail = await self._client.server_detail(int(server_id))
+            return json_response(detail)
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def api_server_start(self, server_id: str):
+        try:
+            body = await self._safe_json_body()
+            wait = max(0, min(int(body.get("wait_seconds", 20) or 0), 180))
+            message = await self._client.start(int(server_id), wait_seconds=wait)
+            logger.info(f"[mslx][WebUI] 启动实例 {server_id}: {message}")
+            return json_response({"message": message})
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def api_server_stop(self, server_id: str):
+        try:
+            body = await self._safe_json_body()
+            wait = max(0, min(int(body.get("wait_seconds", 30) or 0), 180))
+            message = await self._client.stop(int(server_id), wait_seconds=wait)
+            logger.info(f"[mslx][WebUI] 停止实例 {server_id}: {message}")
+            return json_response({"message": message})
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def api_server_restart(self, server_id: str):
+        try:
+            body = await self._safe_json_body()
+            wait = max(0, min(int(body.get("wait_seconds", 30) or 0), 180))
+            message = await self._client.restart(int(server_id), wait_seconds=wait)
+            logger.info(f"[mslx][WebUI] 重启实例 {server_id}: {message}")
+            return json_response({"message": message})
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def api_server_kill(self, server_id: str):
+        try:
+            message = await self._client.kill(int(server_id))
+            logger.warning(f"[mslx][WebUI] 强制终止实例 {server_id}: {message}")
+            return json_response({"message": message})
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def api_server_logs(self, server_id: str):
+        try:
+            lines = request.query.get("lines", 50, type=int)
+            lines = max(1, min(lines, 500))
+            data = await self._client.server_logs(int(server_id), lines=lines)
+            return json_response(data)
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def api_server_command(self, server_id: str):
+        try:
+            body = await self._safe_json_body()
+            command = str(body.get("command", "")).strip()
+            if not command:
+                return error_response("请输入要发送的指令", status_code=400)
+            message = await self._client.send_command(int(server_id), command)
+            logger.info(f"[mslx][WebUI] 发送控制台指令到 {server_id}: {command}")
+            return json_response({"message": message})
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def api_events(self):
+        try:
+            data = await self._client.events(0)
+            events = data.get("events") or []
+            return json_response({"events": events[-30:], "latestId": data.get("latestId", 0)})
+        except Exception as e:
+            return self._api_fail(e)
+
+    async def _safe_json_body(self) -> dict:
+        """读取 JSON 请求体；视图的 apiPost 可能不携带 body。"""
+        try:
+            body = await request.json(default={})
+            return body if isinstance(body, dict) else {}
+        except Exception:
+            return {}
 
     # ==================== 生命周期 ====================
 
