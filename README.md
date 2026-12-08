@@ -1,4 +1,10 @@
-# astrbot_plugin_mslx
+<div align="center">
+  <img src="./logo.png" width="128" alt="astrbot_plugin_mslx" />
+  <h1>astrbot_plugin_mslx</h1>
+  <p><i>AstrBot x MSLX 联动插件（AstrBot 端）</i></p>
+</div>
+
+---
 
 AstrBot x MSLX 联动插件（AstrBot 端）。配合 MSLX 开服器侧的 `mslx-plugin-astrbot-bridge` 插件使用，
 在聊天平台（QQ / Telegram / 微信 / 飞书 / 钉钉 / Discord 等 AstrBot 支持的任意平台）中通过
