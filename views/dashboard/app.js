@@ -12,7 +12,7 @@ const STATUS = {
   4: { text: "重启中", cls: "st-4", icon: "🔄" },
 };
 
-const state = { servers: [], status: null, timer: null, confirmFn: null, busy: false };
+const state = { servers: [], tunnels: [], status: null, timer: null, confirmFn: null, busy: false };
 
 function fmtUptime(seconds) {
   const total = Number(seconds) || 0;
@@ -77,6 +77,8 @@ function renderStatus(d) {
     { k: "实例总数", v: host.totalInstances ?? "-" },
     { k: "运行中", v: host.runningInstances ?? "-" },
     { k: "启动中", v: host.startingInstances ?? "-" },
+    { k: "隧道总数", v: host.totalTunnels ?? "-" },
+    { k: "运行中隧道", v: host.runningTunnels ?? "-" },
     { k: "桥接令牌", v: d.token_set ? "已配置" : "未配置" },
     { k: "桥接版本", v: ok && d.bridge.pluginVersion ? `v${d.bridge.pluginVersion}` : "-" },
     {
@@ -133,6 +135,10 @@ function renderServers(servers) {
       const meta = running
         ? `已运行 ${fmtUptime(s.uptimeSeconds)} · 👤 ${s.onlinePlayers ?? 0}`
         : `核心：${esc(s.core || "-")}`;
+      const addrs = (s.publicAddresses || []).filter(Boolean);
+      const addrLine = addrs.length
+        ? `<span class="mono">🌐 ${esc(addrs.join(" / "))}</span>`
+        : `<span>未匹配到内网穿透隧道</span>`;
       return `
         <div class="card server-card">
           <div class="server-head">
@@ -142,6 +148,7 @@ function renderServers(servers) {
             <span class="status-pill ${st.cls}">${st.text}</span>
           </div>
           <div class="server-meta"><span>${meta}</span></div>
+          <div class="server-meta">${addrLine}</div>
           <div class="server-actions">${serverActions(s)}</div>
         </div>`;
     })
@@ -154,6 +161,58 @@ function renderServers(servers) {
     .map((s) => `<option value="${s.id}">${esc(s.name)} (ID:${s.id})</option>`)
     .join("");
   if (prev && state.servers.some((s) => String(s.id) === prev)) sel.value = prev;
+}
+
+// ===== 隧道渲染 =====
+function isP2P(proxy) {
+  if (typeof proxy.isP2P === "boolean") return proxy.isP2P;
+  return String(proxy.type || "").toLowerCase().includes("xtcp");
+}
+
+function usableAddress(addr) {
+  const s = String(addr ?? "").trim();
+  if (!s) return false;
+  if (s.includes("未知") || s.toLowerCase().startsWith("unknown")) return false;
+  return !(s.endsWith(":?") || s.endsWith(":-"));
+}
+
+function renderTunnels(tunnels) {
+  state.tunnels = tunnels || [];
+  const list = $("tunnel-list");
+  const running = state.tunnels.filter((t) => t.running).length;
+  $("tunnel-summary").textContent = state.tunnels.length
+    ? `共 ${state.tunnels.length} 个 · 运行中 ${running} 个`
+    : "";
+  if (!state.tunnels.length) {
+    list.innerHTML = '<li class="placeholder">MSLX 上还没有任何隧道配置</li>';
+    return;
+  }
+  list.innerHTML = state.tunnels
+    .map((t) => {
+      const parts = [];
+      for (const p of t.proxies || []) {
+        if (isP2P(p)) {
+          parts.push(`🎮 P2P 房间 ${esc(p.proxyName || "-")}（密钥 ${esc(p.remoteAddressMain || "-")}）`);
+        } else if (usableAddress(p.remoteAddressMain)) {
+          parts.push(`🌐 <span class="mono">${esc(p.remoteAddressMain)}</span>`);
+        }
+      }
+      const tags = (t.tags || []).map((x) => `<span class="tag">${esc(x)}</span>`).join("");
+      const detail = parts.length
+        ? parts.join(" · ")
+        : `<span class="muted">${esc(t.parseMessage || "暂无连接地址")}</span>`;
+      return `
+        <li>
+          <div class="tunnel-main">
+            <span>${t.running ? "🟢" : "⚪"}</span>
+            <strong>${esc(t.name || "-")}</strong>
+            <span class="t">ID:${esc(t.id)} · ${esc(t.service || "-")}${t.configType ? " · " + esc(t.configType) : ""}</span>
+            ${tags}
+          </div>
+          <div class="sub">${detail}</div>
+        </li>`;
+    })
+    .join("");
 }
 
 // ===== 事件渲染 =====
@@ -193,6 +252,15 @@ async function loadServers() {
   }
 }
 
+async function loadTunnels() {
+  try {
+    const d = await bridge.apiGet("tunnels");
+    renderTunnels(d.tunnels);
+  } catch {
+    $("tunnel-list").innerHTML = '<li class="placeholder">隧道加载失败</li>';
+  }
+}
+
 async function loadEvents() {
   try {
     const d = await bridge.apiGet("events");
@@ -203,7 +271,7 @@ async function loadEvents() {
 }
 
 async function refreshAll() {
-  await Promise.all([loadStatus(), loadServers(), loadEvents()]);
+  await Promise.all([loadStatus(), loadServers(), loadTunnels(), loadEvents()]);
 }
 
 // ===== 实例操作 =====

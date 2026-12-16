@@ -9,18 +9,24 @@
 import asyncio
 
 from astrbot.api import AstrBotConfig, logger
-from astrbot.api.event import AstrMessageEvent, MessageChain, MessageEventResult, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, register
 from astrbot.api.web import error_response, json_response, request
 
 from .mslx_client import (
     BridgeError,
     MslxClient,
+    format_all_addresses,
     format_events,
     format_logs,
+    format_server_address,
     format_server_detail,
     format_servers,
+    format_tunnel,
+    format_tunnels,
     resolve_server,
+    resolve_tunnel,
+    server_address_lines,
 )
 
 PLUGIN_NAME = "astrbot_plugin_mslx"
@@ -30,6 +36,8 @@ HELP_TEXT = """🤖 MSLX 开服器联动（astrbot_plugin_mslx）
 指令用法（/mslx）：
   /mslx ping                 测试与 MSLX 的连接
   /mslx status [名称]        查询实例状态（留空查看全部）
+  /mslx address [名称]       查询服务器公网地址（留空查看全部）
+  /mslx tunnels [名称/ID]    查看隧道管理信息（留空查看全部）
   /mslx start <名称>         启动实例
   /mslx stop <名称>          停止实例
   /mslx restart <名称>       重启实例
@@ -39,11 +47,12 @@ HELP_TEXT = """🤖 MSLX 开服器联动（astrbot_plugin_mslx）
   /mslx create <名称>        创建新实例（管理员）
 
 也可以直接用自然语言跟我说，例如：
-  "看看现在哪个服务器开着" "帮我开一下生存服" "十分钟后关服怎么操作"
+  "看看现在哪个服务器开着" "帮我开一下生存服" "生存服的公网地址是多少"
+  "看看隧道管理里有哪些隧道" "十分钟后关服怎么操作"
   （自然语言理解需要在 WebUI 配置好大语言模型提供商）"""
 
 
-@register("astrbot_plugin_mslx", "astrbot-mslx", "与 MSLX 开服器联动，自然语言远程管理服务器。", "v1.0.0")
+@register("astrbot_plugin_mslx", "astrbot-mslx", "与 MSLX 开服器联动，自然语言远程管理服务器。", "v1.1.2")
 class MslxPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -76,6 +85,7 @@ class MslxPlugin(Star):
         reg(f"{p}/servers/<server_id>/logs", self.api_server_logs, ["GET"], "控制台日志")
         reg(f"{p}/servers/<server_id>/command", self.api_server_command, ["POST"], "发送控制台指令")
         reg(f"{p}/events", self.api_events, ["GET"], "最近实例事件")
+        reg(f"{p}/tunnels", self.api_tunnels, ["GET"], "隧道管理（含公网地址）")
         logger.info("[mslx] WebUI 可视化视图 API 已注册")
 
     def _api_fail(self, e: Exception):
@@ -107,6 +117,8 @@ class MslxPlugin(Star):
                         "totalInstances": host.get("totalInstances", 0),
                         "runningInstances": host.get("runningInstances", 0),
                         "startingInstances": host.get("startingInstances", 0),
+                        "totalTunnels": host.get("totalTunnels", 0),
+                        "runningTunnels": host.get("runningTunnels", 0),
                     }
                 except BridgeError as e:
                     data["bridge"] = {"ok": False, "error": str(e)}
@@ -197,6 +209,13 @@ class MslxPlugin(Star):
         except Exception as e:
             return self._api_fail(e)
 
+    async def api_tunnels(self):
+        try:
+            tunnels = await self._client.list_tunnels()
+            return json_response({"tunnels": tunnels})
+        except Exception as e:
+            return self._api_fail(e)
+
     async def _safe_json_body(self) -> dict:
         """读取 JSON 请求体；视图的 apiPost 可能不携带 body。"""
         try:
@@ -274,9 +293,12 @@ class MslxPlugin(Star):
             host = await self._client.host()
             total = host.get("totalInstances", "?")
             running = host.get("runningInstances", "?")
+            total_tunnels = host.get("totalTunnels", "?")
+            running_tunnels = host.get("runningTunnels", "?")
             yield event.plain_result(
                 f"🟢 MSLX 连接正常\n"
                 f"实例总数：{total}，运行中：{running}\n"
+                f"隧道总数：{total_tunnels}，运行中：{running_tunnels}\n"
                 f"面板地址：{self.config.get('mslx_base_url')}"
             )
         except Exception as e:
@@ -295,6 +317,31 @@ class MslxPlugin(Star):
             else:
                 servers = await self._client.list_servers()
                 yield event.plain_result(format_servers(servers))
+        except Exception as e:
+            yield event.plain_result(self._err_text(e))
+
+    @mslx.command("address", alias={"地址", "公网", "addr"})
+    async def mslx_address(self, event: AstrMessageEvent, name: str = ""):
+        """查询服务器连接地址（内网穿透隧道），留空查看全部"""
+        if self._cmd_guard(event):
+            return
+        try:
+            yield event.plain_result(await self._server_address_text(name))
+        except Exception as e:
+            yield event.plain_result(self._err_text(e))
+
+    @mslx.command("tunnels", alias={"隧道", "tunnel"})
+    async def mslx_tunnels(self, event: AstrMessageEvent, name: str = ""):
+        """查看隧道管理信息（公网地址 / 运行状态），可指定隧道名称或 ID"""
+        if self._cmd_guard(event):
+            return
+        try:
+            if name.strip():
+                tunnel = await resolve_tunnel(self._client, name)
+                yield event.plain_result(format_tunnel(tunnel))
+            else:
+                tunnels = await self._client.list_tunnels()
+                yield event.plain_result(format_tunnels(tunnels))
         except Exception as e:
             yield event.plain_result(self._err_text(e))
 
@@ -436,192 +483,269 @@ class MslxPlugin(Star):
             yield event.plain_result(self._err_text(e))
 
     # ==================== 自然语言 LLM 工具 ====================
+    # 注意：以下方法必须 return/yield 字符串（工具数据会回传给 LLM，由 LLM 结合用户原话组织回答）；
+    # 不要 yield event.plain_result()，否则 AstrBot 会把固定文案直接发给用户，LLM 拿不到数据。
+
+    def _tool_err_text(self, e: Exception) -> str:
+        return f"操作失败：{e}"
+
+    def _tool_denied_text(self) -> str:
+        return "权限不足：该操作仅管理员可用，当前用户不是管理员，无法执行。"
+
+    async def _tunnels_hint(self) -> str:
+        """没有匹配到隧道时，把隧道管理中的现有隧道附在结果里供 LLM 参考。"""
+        try:
+            tunnels = await self._client.list_tunnels()
+        except Exception:
+            return ""
+        if not tunnels:
+            return "\n\nMSLX 隧道管理中目前也没有任何隧道配置。"
+        return (
+            "\n\n当前 MSLX 隧道管理中的内网穿透隧道（可结合隧道名称/标签/本地端口判断是否对应用户所说的服务器）：\n"
+            + format_tunnels(tunnels)
+        )
+
+    async def _server_address_text(self, server_name: str = "") -> str:
+        name = (server_name or "").strip()
+        if not name or name in ("全部", "所有", "所有实例", "全部实例"):
+            servers = await self._client.list_servers()
+            text = format_all_addresses(servers)
+            if servers and not any(s.get("publicAddresses") for s in servers):
+                text += await self._tunnels_hint()
+            return text
+
+        server = await resolve_server(self._client, name)
+        detail = await self._client.server_detail(int(server["id"]))
+        text = format_server_address(detail)
+        if not server_address_lines(detail):
+            text += await self._tunnels_hint()
+        return text
 
     @filter.llm_tool(name="mslx_list_servers")
-    async def tool_list_servers(self, event: AstrMessageEvent) -> MessageEventResult:
-        """列出 MSLX 上全部服务器实例及其运行状态摘要。"""
-        if not self._session_allowed(event):
-            yield event.plain_result("当前会话未开放 MSLX 管理功能。")
-            return
-        try:
-            servers = await self._client.list_servers()
-            yield event.plain_result(format_servers(servers))
-        except Exception as e:
-            yield event.plain_result(self._err_text(e))
-
-    @filter.llm_tool(name="mslx_query_status")
-    async def tool_query_status(self, event: AstrMessageEvent, server_name: str = "") -> MessageEventResult:
-        """查询 MSLX 服务器实例的详细状态：是否运行中、已运行时长、在线玩家、EULA 等。
-
-        Args:
-            server_name(string): 服务器实例名称（支持名称、ID、标签模糊匹配）；留空或为"全部"时列出所有实例状态
+    async def tool_list_servers(self, event: AstrMessageEvent) -> str:
+        """查看 MSLX 上全部 Minecraft 服务器实例的概览：名称、ID、运行状态、运行时长、在线人数、内网穿透隧道连接地址。
+        当用户想了解有哪些服务器、哪个服务器开着、整体情况如何时调用。
+        工具返回的是实时数据，请根据用户的具体问题和语气用自然语言回答，不要原样照搬固定格式。
         """
         if not self._session_allowed(event):
-            yield event.plain_result("当前会话未开放 MSLX 管理功能。")
-            return
+            return "当前会话未开放 MSLX 管理功能。"
+        try:
+            servers = await self._client.list_servers()
+            return format_servers(servers)
+        except Exception as e:
+            return self._tool_err_text(e)
+
+    @filter.llm_tool(name="mslx_query_status")
+    async def tool_query_status(self, event: AstrMessageEvent, server_name: str = "") -> str:
+        """查询 MSLX 服务器实例的详细状态：是否运行中、已运行时长、在线玩家、EULA、内存、内网穿透隧道连接地址等。
+        当用户想了解某台或全部服务器的运行情况、配置详情、是否正常时调用。
+        工具返回的是实时数据，请根据用户的问题用自然语言提炼回答，不要原样照搬固定格式。
+
+        Args:
+            server_name(string): 服务器实例名称（支持名称、ID、标签模糊匹配）；用户没有指明具体服务器、或想看全部时留空或填"全部"
+        """
+        if not self._session_allowed(event):
+            return "当前会话未开放 MSLX 管理功能。"
         try:
             name = (server_name or "").strip()
             if not name or name in ("全部", "所有", "所有实例", "全部实例"):
                 servers = await self._client.list_servers()
-                yield event.plain_result(format_servers(servers))
-            else:
-                server = await resolve_server(self._client, name)
-                detail = await self._client.server_detail(int(server["id"]))
-                yield event.plain_result(format_server_detail(detail))
+                return format_servers(servers)
+            server = await resolve_server(self._client, name)
+            detail = await self._client.server_detail(int(server["id"]))
+            return format_server_detail(detail)
         except Exception as e:
-            yield event.plain_result(self._err_text(e))
+            return self._tool_err_text(e)
 
     @filter.llm_tool(name="mslx_start_server")
-    async def tool_start_server(self, event: AstrMessageEvent, server_name: str) -> MessageEventResult:
+    async def tool_start_server(self, event: AstrMessageEvent, server_name: str) -> str:
         """启动指定的 Minecraft 服务器实例（需要管理员权限）。
+        当用户要求开服、启动服务器、开机时调用。
+        返回的是执行结果，请用自然语言告知用户结果。
 
         Args:
-            server_name(string): 要启动的服务器实例名称（支持模糊匹配）
+            server_name(string): 要启动的服务器实例名称（支持名称、ID、标签模糊匹配）
         """
         if not self._session_allowed(event):
-            yield event.plain_result("当前会话未开放 MSLX 管理功能。")
-            return
+            return "当前会话未开放 MSLX 管理功能。"
         if not self._is_admin(event):
-            yield event.plain_result(self._deny_admin())
-            return
+            return self._tool_denied_text()
         try:
             server = await resolve_server(self._client, server_name)
             message = await self._client.start(int(server["id"]), wait_seconds=20)
-            yield event.plain_result(f"🚀 {message}")
+            return message
         except Exception as e:
-            yield event.plain_result(self._err_text(e))
+            return self._tool_err_text(e)
 
     @filter.llm_tool(name="mslx_stop_server")
-    async def tool_stop_server(self, event: AstrMessageEvent, server_name: str) -> MessageEventResult:
+    async def tool_stop_server(self, event: AstrMessageEvent, server_name: str) -> str:
         """安全停止指定的 Minecraft 服务器实例（需要管理员权限）。
+        当用户要求关服、停止服务器、关机时调用。
+        返回的是执行结果，请用自然语言告知用户结果。
 
         Args:
-            server_name(string): 要停止的服务器实例名称（支持模糊匹配）
+            server_name(string): 要停止的服务器实例名称（支持名称、ID、标签模糊匹配）
         """
         if not self._session_allowed(event):
-            yield event.plain_result("当前会话未开放 MSLX 管理功能。")
-            return
+            return "当前会话未开放 MSLX 管理功能。"
         if not self._is_admin(event):
-            yield event.plain_result(self._deny_admin())
-            return
+            return self._tool_denied_text()
         try:
             server = await resolve_server(self._client, server_name)
             message = await self._client.stop(int(server["id"]), wait_seconds=30)
-            yield event.plain_result(f"🛑 {message}")
+            return message
         except Exception as e:
-            yield event.plain_result(self._err_text(e))
+            return self._tool_err_text(e)
 
     @filter.llm_tool(name="mslx_restart_server")
-    async def tool_restart_server(self, event: AstrMessageEvent, server_name: str) -> MessageEventResult:
+    async def tool_restart_server(self, event: AstrMessageEvent, server_name: str) -> str:
         """重启指定的 Minecraft 服务器实例（需要管理员权限）。
+        当用户要求重启服务器、重开服务器时调用。
+        返回的是执行结果，请用自然语言告知用户结果。
 
         Args:
-            server_name(string): 要重启的服务器实例名称（支持模糊匹配）
+            server_name(string): 要重启的服务器实例名称（支持名称、ID、标签模糊匹配）
         """
         if not self._session_allowed(event):
-            yield event.plain_result("当前会话未开放 MSLX 管理功能。")
-            return
+            return "当前会话未开放 MSLX 管理功能。"
         if not self._is_admin(event):
-            yield event.plain_result(self._deny_admin())
-            return
+            return self._tool_denied_text()
         try:
             server = await resolve_server(self._client, server_name)
             message = await self._client.restart(int(server["id"]), wait_seconds=30)
-            yield event.plain_result(f"🔄 {message}")
+            return message
         except Exception as e:
-            yield event.plain_result(self._err_text(e))
+            return self._tool_err_text(e)
 
     @filter.llm_tool(name="mslx_get_online_players")
-    async def tool_get_online_players(self, event: AstrMessageEvent, server_name: str) -> MessageEventResult:
-        """获取指定服务器实例当前的在线玩家名单。
+    async def tool_get_online_players(self, event: AstrMessageEvent, server_name: str) -> str:
+        """获取指定 Minecraft 服务器实例当前的在线玩家名单与人数。
+        当用户问现在谁在玩、服里有没有人、在线人数多少时调用。
+        工具返回的是实时数据，请根据用户的问题用自然语言回答，不要原样照搬固定格式。
 
         Args:
-            server_name(string): 服务器实例名称（支持模糊匹配）
+            server_name(string): 服务器实例名称（支持名称、ID、标签模糊匹配）
         """
         if not self._session_allowed(event):
-            yield event.plain_result("当前会话未开放 MSLX 管理功能。")
-            return
+            return "当前会话未开放 MSLX 管理功能。"
         try:
             server = await resolve_server(self._client, server_name)
             detail = await self._client.server_detail(int(server["id"]))
             if not detail.get("running"):
-                yield event.plain_result(f"⚪ 实例 [{detail.get('name')}] 当前未运行，没有在线玩家。")
-                return
+                return f"实例 [{detail.get('name')}] 当前未运行，没有在线玩家。"
             players = detail.get("players") or []
             count = detail.get("onlinePlayers", len(players))
-            text = (
-                f"👤 实例 [{detail.get('name')}] 在线 {count} 人：{'、'.join(players)}"
-                if players
-                else f"👤 实例 [{detail.get('name')}] 在线 {count} 人，暂时没有人。"
-            )
-            yield event.plain_result(text)
+            if players:
+                return f"实例 [{detail.get('name')}] 当前在线 {count} 人：{'、'.join(players)}"
+            return f"实例 [{detail.get('name')}] 当前在线 {count} 人，暂时没有玩家。"
         except Exception as e:
-            yield event.plain_result(self._err_text(e))
+            return self._tool_err_text(e)
 
     @filter.llm_tool(name="mslx_get_server_logs")
-    async def tool_get_server_logs(self, event: AstrMessageEvent, server_name: str, lines: float = 30) -> MessageEventResult:
-        """获取指定服务器实例最近的控制台日志。
+    async def tool_get_server_logs(self, event: AstrMessageEvent, server_name: str, lines: float = 30) -> str:
+        """获取指定 Minecraft 服务器实例最近的控制台日志。
+        当用户想查看服务器日志、报错、崩溃原因或最近控制台输出时调用。
+        工具返回的是日志数据，请根据用户关注点用自然语言总结，不要原样照搬固定格式。
 
         Args:
-            server_name(string): 服务器实例名称（支持模糊匹配）
+            server_name(string): 服务器实例名称（支持名称、ID、标签模糊匹配）
             lines(number): 需要返回的日志行数，默认 30，最大 200
         """
         if not self._session_allowed(event):
-            yield event.plain_result("当前会话未开放 MSLX 管理功能。")
-            return
+            return "当前会话未开放 MSLX 管理功能。"
         try:
             server = await resolve_server(self._client, server_name)
             data = await self._client.server_logs(int(server["id"]), lines=max(1, min(int(lines), 200)))
-            yield event.plain_result(format_logs(data))
+            return format_logs(data)
         except Exception as e:
-            yield event.plain_result(self._err_text(e))
+            return self._tool_err_text(e)
 
     @filter.llm_tool(name="mslx_send_command")
-    async def tool_send_command(self, event: AstrMessageEvent, server_name: str, command: str) -> MessageEventResult:
-        """向指定服务器实例的控制台发送指令（需要管理员权限）。
+    async def tool_send_command(self, event: AstrMessageEvent, server_name: str, command: str) -> str:
+        """向指定 Minecraft 服务器实例的控制台发送指令（需要管理员权限）。
+        当用户要求给服务器发指令、执行 say/tp/whitelist/op 等控制台命令时调用。
+        返回的是执行结果，请用自然语言告知用户。
 
         Args:
-            server_name(string): 服务器实例名称（支持模糊匹配）
+            server_name(string): 服务器实例名称（支持名称、ID、标签模糊匹配）
             command(string): 要发送的控制台指令，例如 "say 大家好"、"whitelist add Steve"、"op Steve"
         """
         if not self._session_allowed(event):
-            yield event.plain_result("当前会话未开放 MSLX 管理功能。")
-            return
+            return "当前会话未开放 MSLX 管理功能。"
         if not self._is_admin(event):
-            yield event.plain_result(self._deny_admin())
-            return
+            return self._tool_denied_text()
         command = (command or "").strip()
         if not command:
-            yield event.plain_result("请提供要发送的指令内容。")
-            return
+            return "没有提供要发送的指令内容。"
         try:
             server = await resolve_server(self._client, server_name)
             message = await self._client.send_command(int(server["id"]), command)
-            yield event.plain_result(f"✅ {message}")
+            return message
         except Exception as e:
-            yield event.plain_result(self._err_text(e))
+            return self._tool_err_text(e)
 
     @filter.llm_tool(name="mslx_create_server")
-    async def tool_create_server(self, event: AstrMessageEvent, server_name: str) -> MessageEventResult:
-        """在 MSLX 上创建一个新的服务器实例（需要管理员权限）。仅创建实例配置和目录，服务端核心文件需自行上传或在面板中配置。
+    async def tool_create_server(self, event: AstrMessageEvent, server_name: str) -> str:
+        """在 MSLX 上创建一个新的 Minecraft 服务器实例（需要管理员权限）。
+        当用户要求新建、创建服务器实例时调用。仅创建实例配置和目录，服务端核心文件需自行上传或在面板中配置。
+        返回的是创建结果，请用自然语言告知用户。
 
         Args:
             server_name(string): 新实例的名称
         """
         if not self._session_allowed(event):
-            yield event.plain_result("当前会话未开放 MSLX 管理功能。")
-            return
+            return "当前会话未开放 MSLX 管理功能。"
         if not self._is_admin(event):
-            yield event.plain_result(self._deny_admin())
-            return
+            return self._tool_denied_text()
         try:
             data = await self._client.create_server({"name": (server_name or "").strip(), "agree_eula": True})
-            yield event.plain_result(
-                f"📦 实例 [{data.get('name')}] 创建成功（ID:{data.get('id')}）\n"
-                f"目录：{data.get('base_dir') or '-'}\n请将服务端核心放入该目录，或在 MSLX 面板完善配置。"
+            return (
+                f"实例 [{data.get('name')}] 创建成功（ID:{data.get('id')}），实例目录：{data.get('base_dir') or '-'}。"
+                "目前只创建了实例配置和目录，服务端核心文件尚未上传，需要将核心文件放入该目录或在 MSLX 面板完善配置后才能启动。"
             )
         except Exception as e:
-            yield event.plain_result(self._err_text(e))
+            return self._tool_err_text(e)
+
+    @filter.llm_tool(name="mslx_get_server_address")
+    async def tool_get_server_address(self, event: AstrMessageEvent, server_name: str = "") -> str:
+        """获取 Minecraft 服务器的连接地址——即 MSLX 隧道管理中的内网穿透（FRP）隧道地址（域名/IP:端口）、备用地址以及 P2P 联机房间信息。
+        重要：MSLX 上的服务器通常没有独立公网 IP，玩家只能通过「隧道管理」里的内网穿透隧道对外连接。
+        只能根据本工具或 mslx_list_tunnels 返回的真实数据回答，绝对不要编造 IP、端口、域名、"临时公网地址"、"已生成公网地址"或类似内容。
+        当用户询问服务器地址是什么、IP/端口是多少、怎么进服、怎么和朋友联机、有没有公网地址时调用；
+        如果工具结果显示没有匹配到隧道，请如实告知用户当前没有可用的隧道地址，并说明可以在 MSLX 隧道管理中检查或绑定。
+        工具返回的是实时数据，请结合用户的实际问题用自然语言回答，不要原样照搬固定格式。
+
+        Args:
+            server_name(string): 服务器实例名称（支持名称、ID、标签模糊匹配）；用户没有指明具体服务器、或想查看全部服务器地址时留空
+        """
+        if not self._session_allowed(event):
+            return "当前会话未开放 MSLX 管理功能。"
+        try:
+            return await self._server_address_text(server_name)
+        except Exception as e:
+            return self._tool_err_text(e)
+
+    @filter.llm_tool(name="mslx_list_tunnels")
+    async def tool_list_tunnels(self, event: AstrMessageEvent, query: str = "") -> str:
+        """查看 MSLX 隧道管理中的内网穿透隧道（FRP）信息：隧道列表、运行状态、提供者、标签、隧道连接地址与 P2P 联机房间。
+        当用户询问隧道、内网穿透、FRP、映射、隧道是否在运行、某个隧道详情，或想确认有哪些可用连接地址时调用。
+        只能根据工具返回的真实数据回答，不要编造隧道、地址或端口。
+        工具返回的是实时数据，请根据用户的问题用自然语言回答，不要原样照搬固定格式。
+
+        Args:
+            query(string): 隧道名称、ID 或标签（支持模糊匹配）；用户没有指明具体隧道、或想查看全部隧道时留空
+        """
+        if not self._session_allowed(event):
+            return "当前会话未开放 MSLX 管理功能。"
+        try:
+            q = (query or "").strip()
+            if q:
+                tunnel = await resolve_tunnel(self._client, q)
+                return format_tunnel(tunnel)
+            tunnels = await self._client.list_tunnels()
+            return format_tunnels(tunnels)
+        except Exception as e:
+            return self._tool_err_text(e)
 
     # ==================== 事件推送 ====================
 

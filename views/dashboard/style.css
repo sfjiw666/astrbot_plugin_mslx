@@ -143,6 +143,18 @@ body {
 .event-list .t { color: var(--text-2); font-size: 12px; margin-right: 8px; }
 .event-list .placeholder { border: none; }
 
+/* ===== 隧道列表 ===== */
+.mono { font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+.tunnel-list .tunnel-main { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tunnel-list .tunnel-main .t { margin-right: 0; }
+.tunnel-list .tag {
+  font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  background: var(--card-2); color: var(--text-2);
+}
+.tunnel-list .sub { color: var(--text-2); font-size: 12px; margin-top: 4px; }
+.tunnel-list .sub .mono { color: var(--primary); }
+.server-meta .mono { color: var(--text); }
+
 /* ===== 弹层 ===== */
 .modal {
   position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45);

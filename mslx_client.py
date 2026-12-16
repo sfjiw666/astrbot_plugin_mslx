@@ -182,6 +182,18 @@ class MslxClient:
             )
         ).get("data") or {}
 
+    async def list_tunnels(self) -> list:
+        data = (await self.get("/api/plugin/mslx-plugin-astrbot-bridge/bridge/tunnels")).get("data")
+        return data if isinstance(data, list) else []
+
+    async def tunnel_detail(self, tunnel_id: int) -> dict:
+        data = (
+            await self.get(
+                f"/api/plugin/mslx-plugin-astrbot-bridge/bridge/tunnels/{int(tunnel_id)}"
+            )
+        ).get("data")
+        return data or {}
+
 
 # ---------- 名称解析 ----------
 
@@ -228,7 +240,124 @@ async def resolve_server(client: MslxClient, name: str) -> Any:
     raise BridgeError("没有找到匹配的实例。当前有：" + format_server_names(servers))
 
 
+async def resolve_tunnel(client: MslxClient, query: str) -> Any:
+    """按名称/ID/标签模糊解析隧道，返回隧道 dict。"""
+    tunnels = await client.list_tunnels()
+    if not tunnels:
+        raise BridgeError("MSLX 上还没有任何隧道配置")
+
+    q = (query or "").strip()
+    if not q:
+        raise BridgeError("请指定隧道名称或 ID。当前有：" + format_tunnel_names(tunnels))
+
+    if q.isdigit():
+        for t in tunnels:
+            if str(t.get("id")) == q:
+                return t
+
+    lowered = q.lower()
+    exact = [t for t in tunnels if str(t.get("name", "")).lower() == lowered]
+    if len(exact) == 1:
+        return exact[0]
+
+    fuzzy = [
+        t
+        for t in tunnels
+        if lowered in str(t.get("name", "")).lower()
+        or any(lowered in str(tag).lower() for tag in (t.get("tags") or []))
+    ]
+    if len(fuzzy) == 1:
+        return fuzzy[0]
+    if len(fuzzy) > 1:
+        raise BridgeError("匹配到多个隧道，请更具体一些：" + format_tunnel_names(fuzzy))
+    raise BridgeError("没有找到匹配的隧道。当前有：" + format_tunnel_names(tunnels))
+
+
+def format_tunnel_names(tunnels: list) -> str:
+    return "、".join(f"{t.get('name') or '-'}(ID:{t.get('id')})" for t in tunnels)
+
+
 # ---------- 格式化 ----------
+
+
+def _usable_address(address: Any) -> bool:
+    """过滤配置缺失时的占位地址（未知/Unknown/?）。"""
+    if address is None:
+        return False
+    s = str(address).strip()
+    if not s or "未知" in s or s.lower().startswith("unknown"):
+        return False
+    return not (s.endswith(":?") or s.endswith(":-"))
+
+
+def _is_p2p_proxy(proxy: dict) -> bool:
+    if proxy.get("isP2P") is not None:
+        return bool(proxy.get("isP2P"))
+    return "xtcp" in str(proxy.get("type", "")).lower()
+
+
+def _proxy_lines(
+    proxy: dict,
+    tunnel_name: str = "",
+    tunnel_running: Any = None,
+    show_local: bool = False,
+) -> list:
+    """将隧道代理格式化为展示行（内网穿透隧道连接地址 / P2P 联机房间）。"""
+    main = str(proxy.get("remoteAddressMain") or "").strip()
+    backup = str(proxy.get("remoteAddressBackup") or "").strip()
+
+    suffix_parts = []
+    if tunnel_name:
+        suffix_parts.append(f"隧道「{tunnel_name}」")
+    if proxy.get("matchedBy") == "port":
+        suffix_parts.append("按本地端口匹配")
+    if tunnel_running is True:
+        suffix_parts.append("运行中")
+    elif tunnel_running is False:
+        suffix_parts.append("未运行")
+    suffix = f"（{'，'.join(suffix_parts)}）" if suffix_parts else ""
+
+    if _is_p2p_proxy(proxy):
+        room = proxy.get("proxyName") or "-"
+        return [f"  🎮 联机房间（P2P）：房间 {room}，密钥 {main or '-'}{suffix}"]
+
+    if not _usable_address(main):
+        if _usable_address(backup):
+            main, backup = backup, ""
+        else:
+            return []
+
+    lines = [f"  🌐 {main}{suffix}"]
+    if backup and backup != main and _usable_address(backup):
+        lines.append(f"     备用地址：{backup}")
+    local = str(proxy.get("localAddress") or "").strip()
+    if show_local and local and local != "-":
+        lines.append(f"     本地地址：{local}")
+    return lines
+
+
+def server_address_lines(server_detail: dict) -> list:
+    """从实例详情中提取内网穿透隧道连接地址/P2P 信息行（兼容旧版桥接）。"""
+    lines = []
+    addresses = server_detail.get("addresses")
+    if isinstance(addresses, list) and addresses:
+        for a in addresses:
+            if not isinstance(a, dict):
+                continue
+            lines.extend(
+                _proxy_lines(
+                    a,
+                    tunnel_name=str(a.get("tunnelName") or ""),
+                    tunnel_running=a.get("tunnelRunning"),
+                )
+            )
+        return lines
+
+    # 旧版桥接没有 addresses 字段时退回 publicAddresses
+    for addr in server_detail.get("publicAddresses") or []:
+        if _usable_address(addr):
+            lines.append(f"  🌐 {addr}")
+    return lines
 
 
 def format_server_names(servers: list) -> str:
@@ -277,9 +406,13 @@ def format_servers(servers: list) -> str:
         uptime = (
             f" · 已运行 {format_uptime(s.get('uptimeSeconds'))}" if is_running else ""
         )
+        addr_line = ""
+        addrs = [str(a) for a in (s.get("publicAddresses") or []) if _usable_address(a)]
+        if addrs:
+            addr_line = f"\n    🌐 隧道地址：{' / '.join(addrs)}"
         lines.append(
             f"  {status_label(s.get('status'))} {s.get('name')} (ID:{s.get('id')})"
-            f"{uptime}{player_text}"
+            f"{uptime}{player_text}{addr_line}"
         )
     lines.append(f"\n共 {len(servers)} 个实例，其中 {running} 个运行中。")
     return "\n".join(lines)
@@ -304,6 +437,14 @@ def format_server_detail(d: dict) -> str:
     if mem:
         lines.append(f"内存：{' / '.join(mem)}")
     lines.append(f"EULA：{'已同意' if d.get('eulaAgreed') else '未同意（首次启动前需要同意）'}")
+    addr_lines = server_address_lines(d)
+    if addr_lines:
+        lines.append("连接地址（内网穿透隧道）：")
+        lines.extend(addr_lines)
+    elif d.get("bindFrpId"):
+        lines.append(f"连接地址：已绑定隧道 {d.get('bindFrpId')}，暂未解析到地址")
+    elif "bindFrpId" in d:
+        lines.append("连接地址：未匹配到内网穿透隧道")
     if running:
         lines.append(f"已运行：{format_uptime(d.get('uptimeSeconds'))}")
         players = d.get("players") or []
@@ -313,6 +454,112 @@ def format_server_detail(d: dict) -> str:
             lines.append("在线玩家：无")
     else:
         lines.append(f"目录：{d.get('base_dir') or d.get('base') or '-'}")
+    return "\n".join(lines)
+
+
+def format_server_address(d: dict) -> str:
+    """格式化单个实例的连接地址查询结果（内网穿透隧道地址）。"""
+    if not d:
+        return "未获取到实例信息。"
+    name = d.get("name") or "-"
+    lines = server_address_lines(d)
+    if lines:
+        return (
+            f"🌐 实例 [{name}] 的连接地址（来自 MSLX 隧道管理的内网穿透隧道）：\n"
+            + "\n".join(lines)
+        )
+
+    bind_frp_id = d.get("bindFrpId")
+    if bind_frp_id:
+        return (
+            f"📭 实例 [{name}] 绑定了隧道 {bind_frp_id}，但暂未解析到可用的连接地址。\n"
+            "可能原因：隧道配置非 TOML 格式、配置文件缺失，或隧道已被删除。"
+            "MSLX 服务器本身没有独立公网 IP，对外连接需要依赖隧道管理中的内网穿透隧道。"
+            "可在 MSLX 面板「隧道管理」中检查，也可查看 /mslx tunnels 获取全部隧道信息。"
+        )
+    return (
+        f"📭 实例 [{name}] 没有绑定隧道，按服务器端口也未匹配到隧道，暂无内网穿透连接地址。\n"
+        "MSLX 服务器本身没有独立公网 IP，玩家需要通过隧道管理中的内网穿透隧道地址连接。"
+        "可在 MSLX 面板「隧道管理」中查看现有隧道，并在实例设置中绑定对应隧道。"
+    )
+
+
+def format_all_addresses(servers: list) -> str:
+    """格式化实例列表的内网穿透连接地址总览。"""
+    if not servers:
+        return "📭 MSLX 上还没有任何服务器实例。"
+    lines = ["🌐 MSLX 服务器连接地址（来自内网穿透隧道）："]
+    for s in servers:
+        addrs = [str(a) for a in (s.get("publicAddresses") or []) if _usable_address(a)]
+        head = f"  {status_label(s.get('status'))} {s.get('name')} (ID:{s.get('id')})："
+        if addrs:
+            lines.append(head + " / ".join(addrs))
+        elif s.get("bindFrpId"):
+            lines.append(head + f"已绑定隧道 {s.get('bindFrpId')}，暂未解析到地址")
+        else:
+            lines.append(head + "未匹配到内网穿透隧道")
+    return "\n".join(lines)
+
+
+def format_tunnels(tunnels: list) -> str:
+    """格式化隧道管理列表。"""
+    if not tunnels:
+        return "📭 MSLX 上还没有任何隧道配置。"
+    running_count = sum(1 for t in tunnels if t.get("running"))
+    lines = [f"🚇 MSLX 隧道列表（共 {len(tunnels)} 个，运行中 {running_count} 个）："]
+    for t in tunnels:
+        icon = "🟢" if t.get("running") else "⚪"
+        tags = t.get("tags") or []
+        tag_text = f" · 标签：{'、'.join(str(x) for x in tags)}" if tags else ""
+
+        addrs = [str(a) for a in (t.get("publicAddresses") or []) if _usable_address(a)]
+        p2p_rooms = []
+        for p in t.get("proxies") or []:
+            if isinstance(p, dict) and _is_p2p_proxy(p):
+                p2p_rooms.append(str(p.get("proxyName") or "-"))
+
+        if addrs:
+            addr_text = " / ".join(addrs)
+        elif p2p_rooms:
+            addr_text = f"P2P 联机房间 {'、'.join(p2p_rooms)}"
+        elif t.get("parseMessage"):
+            addr_text = f"暂无地址（{t.get('parseMessage')}）"
+        else:
+            addr_text = "暂无地址"
+
+        lines.append(
+            f"  {icon} {t.get('name') or '-'} (ID:{t.get('id')})"
+            f" · {t.get('service') or '-'} · {addr_text}{tag_text}"
+        )
+    return "\n".join(lines)
+
+
+def format_tunnel(d: dict) -> str:
+    """格式化单个隧道详情。"""
+    if not d:
+        return "未获取到隧道信息。"
+    running = bool(d.get("running"))
+    lines = [
+        f"🚇 隧道 [{d.get('name') or '-'}] (ID:{d.get('id')})",
+        f"状态：{'🟢 运行中' if running else '⚪ 未运行'}",
+        f"提供者：{d.get('service') or '-'}",
+        f"配置格式：{d.get('configType') or '-'}",
+    ]
+    tags = d.get("tags") or []
+    if tags:
+        lines.append(f"标签：{'、'.join(str(t) for t in tags)}")
+
+    proxy_lines = []
+    for p in d.get("proxies") or []:
+        if isinstance(p, dict):
+            proxy_lines.extend(_proxy_lines(p, show_local=True))
+    if proxy_lines:
+        lines.append("连接信息：")
+        lines.extend(proxy_lines)
+    elif d.get("parseMessage"):
+        lines.append(f"连接信息：暂无（{d.get('parseMessage')}）")
+    else:
+        lines.append("连接信息：暂无（配置中未找到 proxies/visitors）")
     return "\n".join(lines)
 
 
