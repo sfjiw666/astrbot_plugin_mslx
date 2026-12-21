@@ -85,6 +85,10 @@ function renderStatus(d) {
       k: "事件推送",
       v: d.event_push ? `已开启（${d.push_targets} 个会话）` : "未开启",
     },
+    {
+      k: "聊天转发",
+      v: d.chat_relay ? `已开启（${d.chat_relay_routes ?? 0} 条路由）` : "未开启",
+    },
   ];
   $("status-grid").innerHTML = cells
     .map((c) => `<div class="status-item"><div class="k">${esc(c.k)}</div><div class="v">${esc(c.v)}</div></div>`)

@@ -182,6 +182,21 @@ class MslxClient:
             )
         ).get("data") or {}
 
+    async def chat_events(self, since_id: int = 0, limit: int = 200) -> dict:
+        return (
+            await self.get(
+                f"/api/plugin/mslx-plugin-astrbot-bridge/bridge/chat"
+                f"?sinceId={int(since_id)}&limit={int(limit)}"
+            )
+        ).get("data") or {}
+
+    async def send_chat(self, server_id: int, sender: str, message: str) -> str:
+        body = await self.post(
+            f"/api/plugin/mslx-plugin-astrbot-bridge/bridge/servers/{int(server_id)}/chat",
+            {"sender": sender, "message": message},
+        )
+        return body.get("message") or "群聊消息已发送到服务器"
+
     async def list_tunnels(self) -> list:
         data = (await self.get("/api/plugin/mslx-plugin-astrbot-bridge/bridge/tunnels")).get("data")
         return data if isinstance(data, list) else []

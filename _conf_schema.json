@@ -54,5 +54,24 @@
     "hint": "轮询 MSLX 事件流的间隔。",
     "default": 60,
     "slider": { "min": 30, "max": 600, "step": 10 }
+  },
+  "enable_chat_relay": {
+    "description": "启用玩家聊天转发（双向）",
+    "type": "bool",
+    "hint": "总开关：开启后，MSLX 服务器内玩家的聊天会转发到下方配置的对应群聊，对应群聊中的普通消息（非机器人指令/@机器人）也会转发到服务器游戏内聊天；关闭后停止双向转发（无需重载插件，下一次轮询即生效）。",
+    "default": false
+  },
+  "chat_relay_routes": {
+    "description": "聊天转发目标（服务器=会话，双向生效）",
+    "type": "list",
+    "hint": "每项一条：服务器名称或ID=会话UMO，例如：生存服=aiocqhttp:GroupMessage:123456789。也可只填写会话UMO（如 aiocqhttp:GroupMessage:123456789），将作为所有服务器的默认目标。可配置多条；同一服务器可配置多个目标；服务器写 * 表示默认目标。方向：服务器内玩家聊天 -> 该会话；该会话的普通群消息 -> 对应服务器游戏内。可发送 /mslx umo 查看当前会话 UMO，发送 /mslx chatstatus 查看转发状态与诊断。",
+    "default": []
+  },
+  "chat_relay_poll_interval_seconds": {
+    "description": "聊天转发轮询间隔（秒）",
+    "type": "int",
+    "hint": "轮询 MSLX 玩家聊天消息的间隔，越小转发越及时；建议 2-5 秒。",
+    "default": 3,
+    "slider": { "min": 2, "max": 60, "step": 1 }
   }
 }

@@ -4,9 +4,12 @@
 - 自然语言管理服务器（经 LLM 工具调用）：开服/关服/重启/查状态/查玩家/控制台指令/创建实例
 - /mslx 指令组：不依赖 LLM 的快捷指令
 - 实例生命周期事件轮询推送（开服/停服/崩溃 -> 指定会话）
+- 服务器内玩家聊天转发到对应群聊（由 enable_chat_relay 开关控制）
 """
 
 import asyncio
+import json
+import time
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
@@ -45,6 +48,12 @@ HELP_TEXT = """🤖 MSLX 开服器联动（astrbot_plugin_mslx）
   /mslx logs <名称> [行数]   查看控制台日志
   /mslx cmd <名称> <指令>    发送控制台指令（管理员）
   /mslx create <名称>        创建新实例（管理员）
+  /mslx umo                  查看当前会话 UMO（配置聊天转发路由用）
+  /mslx chatstatus           查看聊天双向转发状态与诊断信息
+
+玩家聊天转发：在 WebUI 插件配置中开启「启用玩家聊天转发」并配置「聊天转发目标」后，
+服务器内玩家的聊天（<玩家昵称> 对话内容）会实时转发到对应群聊；
+对应群聊中的普通消息（非机器人指令/@机器人）也会转发到服务器游戏内聊天。
 
 也可以直接用自然语言跟我说，例如：
   "看看现在哪个服务器开着" "帮我开一下生存服" "生存服的公网地址是多少"
@@ -52,7 +61,7 @@ HELP_TEXT = """🤖 MSLX 开服器联动（astrbot_plugin_mslx）
   （自然语言理解需要在 WebUI 配置好大语言模型提供商）"""
 
 
-@register("astrbot_plugin_mslx", "astrbot-mslx", "与 MSLX 开服器联动，自然语言远程管理服务器。", "v1.1.2")
+@register("astrbot_plugin_mslx", "astrbot-mslx", "与 MSLX 开服器联动，自然语言远程管理服务器。", "v1.3.1")
 class MslxPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -64,6 +73,17 @@ class MslxPlugin(Star):
         )
         self._push_task: asyncio.Task | None = None
         self._push_warned = False
+        self._chat_relay_task: asyncio.Task | None = None
+        self._chat_relay_stats = {
+            "last_poll_time": None,
+            "last_poll_error": None,
+            "last_fetch_count": 0,
+            "last_chat_id": 0,
+            "forwarded_to_group": 0,
+            "forwarded_to_game": 0,
+            "last_to_game_error": None,
+        }
+        self._chat_last_warned_error: str | None = None
         self._register_web_apis()
 
     # ==================== WebUI 可视化视图后端 API ====================
@@ -105,6 +125,8 @@ class MslxPlugin(Star):
                 "token_set": token_set,
                 "event_push": bool(self.config.get("enable_event_push", False)),
                 "push_targets": len(self.config.get("push_targets") or []),
+                "chat_relay": bool(self.config.get("enable_chat_relay", False)),
+                "chat_relay_routes": len(self.config.get("chat_relay_routes") or []),
                 "admin_ids": len(self.config.get("admin_ids") or []),
             }
             if data["configured"]:
@@ -231,6 +253,8 @@ class MslxPlugin(Star):
         logger.info("[mslx] 插件已加载")
         if bool(self.config.get("enable_event_push", False)):
             self._push_task = asyncio.create_task(self._event_push_loop())
+        # 聊天转发循环常驻运行，由 enable_chat_relay 开关在每次轮询时动态控制
+        self._chat_relay_task = asyncio.create_task(self._chat_relay_loop())
 
     async def terminate(self):
         if self._push_task:
@@ -240,6 +264,13 @@ class MslxPlugin(Star):
             except (asyncio.CancelledError, Exception):
                 pass
             self._push_task = None
+        if self._chat_relay_task:
+            self._chat_relay_task.cancel()
+            try:
+                await self._chat_relay_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._chat_relay_task = None
         await self._client.close()
         logger.info("[mslx] 插件已卸载")
 
@@ -344,6 +375,129 @@ class MslxPlugin(Star):
                 yield event.plain_result(format_tunnels(tunnels))
         except Exception as e:
             yield event.plain_result(self._err_text(e))
+
+    @mslx.command("umo")
+    async def mslx_umo(self, event: AstrMessageEvent):
+        """查看当前会话 UMO（配置玩家聊天转发路由用）"""
+        if self._cmd_guard(event):
+            return
+        enabled = "已开启" if bool(self.config.get("enable_chat_relay", False)) else "未开启"
+        yield event.plain_result(
+            f"当前会话 UMO：{event.unified_msg_origin}\n"
+            f"玩家聊天转发开关：{enabled}\n"
+            "配置方法：在 AstrBot WebUI 本插件配置的「聊天转发目标」中添加一项，格式：服务器名称或ID=上面这串 UMO\n"
+            "例如：生存服=" + str(event.unified_msg_origin)
+        )
+
+    @staticmethod
+    def _version_tuple(version: str) -> tuple:
+        parts = []
+        for seg in str(version or "").strip().lstrip("vV").split("."):
+            digits = ""
+            for ch in seg:
+                if ch.isdigit():
+                    digits += ch
+                else:
+                    break
+            parts.append(int(digits) if digits else 0)
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts[:3])
+
+    @mslx.command("chatstatus", alias={"转发状态"})
+    async def mslx_chatstatus(self, event: AstrMessageEvent):
+        """查看玩家聊天双向转发状态与诊断信息"""
+        if self._cmd_guard(event):
+            return
+        enabled = bool(self.config.get("enable_chat_relay", False))
+        raw = self.config.get("chat_relay_routes") or []
+        routes = self._parse_chat_routes()
+        umo = str(event.unified_msg_origin)
+        specific, has_wildcard = self._server_keys_for_umo(umo)
+
+        lines = [
+            "💬 聊天双向转发状态",
+            f"总开关（enable_chat_relay）：{'✅ 已开启' if enabled else '❌ 未开启（请在插件配置中打开）'}",
+            f"当前会话 UMO：{umo}",
+        ]
+        if specific or has_wildcard:
+            target = "、".join(specific) if specific else "未指定具体服务器"
+            if has_wildcard:
+                target += "（含通配符默认目标）"
+            lines.append(f"当前会话路由：✅ 已匹配 → {target}")
+        else:
+            lines.append("当前会话路由：❌ 未匹配（此群消息不会转发到游戏）")
+
+        raw_count = len(raw) if isinstance(raw, (list, dict)) else 0
+        if routes:
+            lines.append(f"已解析路由（{len(routes)} 条）：")
+            for key, target_umo in routes[:10]:
+                lines.append(f"  · {key} → {target_umo}")
+            if len(routes) > 10:
+                lines.append(f"  · … 共 {len(routes)} 条")
+        else:
+            lines.append(
+                f"已解析路由：❌ 无（原始配置 {raw_count} 项）；请填写：服务器名或ID=UMO，"
+                "或直接填写 UMO（将作为所有服务器的默认目标）"
+            )
+
+        ping_ok = False
+        try:
+            ping = await self._client.ping()
+            ver = str(ping.get("pluginVersion") or "未知")
+            ping_ok = True
+            lines.append(f"MSLX 桥接插件版本：{ver}")
+            if self._version_tuple(ver) < (1, 2, 0):
+                lines.append(
+                    "⚠️ 桥接插件版本过低：游戏→群需要 >= 1.2.0，群→游戏需要 >= 1.3.0，"
+                    "请更新 MSLX 端 DLL 并重启 MSLX"
+                )
+            elif self._version_tuple(ver) < (1, 3, 0):
+                lines.append("⚠️ 桥接插件版本 < 1.3.0：暂不支持群→游戏方向，请更新 MSLX 端 DLL 并重启 MSLX")
+        except Exception as e:
+            lines.append(f"❌ 无法连接 MSLX 桥接：{e}")
+
+        if ping_ok:
+            try:
+                data = await self._client.chat_events(0, 1)
+                cur = int(data.get("currentId") or 0)
+                lines.append(f"玩家聊天流：✅ 可读取（桥接启动以来已捕获 {cur} 条玩家聊天）")
+                msgs = data.get("messages") or []
+                if msgs and isinstance(msgs[0], dict):
+                    m = msgs[0]
+                    preview = str(m.get("message") or "")
+                    if len(preview) > 30:
+                        preview = preview[:30] + "…"
+                    lines.append(
+                        f"最早捕获示例：[{m.get('instanceName') or m.get('instanceId')}] "
+                        f"<{m.get('player')}> {preview}"
+                    )
+                if cur == 0:
+                    lines.append(
+                        "⏳ 尚未捕获到玩家聊天：请确认服务器正在运行，且玩家聊天会输出到控制台"
+                        "（标准格式 <玩家名> 消息）"
+                    )
+            except BridgeError as e:
+                extra = (
+                    "（桥接插件版本可能过低，聊天接口需 >= 1.2.0 并重启 MSLX）"
+                    if e.status in (404, 405)
+                    else ""
+                )
+                lines.append(f"❌ 无法读取玩家聊天流：{e}{extra}")
+
+        stats = self._chat_relay_stats
+        lines.append(
+            f"游戏→群轮询：{stats.get('last_poll_time') or '尚未轮询'}，"
+            f"最近拉取 {stats.get('last_fetch_count', 0)} 条，"
+            f"累计发送到群 {stats.get('forwarded_to_group', 0)} 次"
+        )
+        if stats.get("last_poll_error"):
+            lines.append(f"最近轮询错误：{stats['last_poll_error']}")
+        lines.append(f"群→游戏累计发送：{stats.get('forwarded_to_game', 0)} 次")
+        if stats.get("last_to_game_error"):
+            lines.append(f"最近群→游戏错误：{stats['last_to_game_error']}")
+        lines.append("提示：@机器人、/ 开头的指令、机器人自己的消息不会从群转发到游戏；服务器未运行也不会发送。")
+        yield event.plain_result("\n".join(lines))
 
     @mslx.command("start", alias={"开机", "开服"})
     async def mslx_start(self, event: AstrMessageEvent, name: str, wait_seconds: int = 20):
@@ -807,3 +961,323 @@ class MslxPlugin(Star):
             raise
         except Exception as e:
             logger.error(f"[mslx] 事件推送循环异常退出: {e}")
+
+    # ==================== 玩家聊天转发 ====================
+
+    async def _load_chat_cursor(self) -> dict:
+        try:
+            saved = await self.get_kv_data("chat_relay_cursor", None)
+            if isinstance(saved, dict):
+                return dict(saved)
+            if isinstance(saved, str) and saved.strip():
+                data = json.loads(saved)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            pass
+        return {}
+
+    async def _save_chat_cursor(self, state: dict):
+        try:
+            await self.put_kv_data("chat_relay_cursor", json.dumps(state))
+        except Exception:
+            pass
+
+    def _parse_chat_routes(self) -> list:
+        """解析聊天转发路由：支持 "服务器名或ID=UMO"；只填 UMO 时按通配符 * 处理。"""
+        raw = self.config.get("chat_relay_routes") or []
+        pairs = []
+        if isinstance(raw, dict):
+            pairs = [(str(k), str(v)) for k, v in raw.items()]
+        else:
+            for item in raw:
+                if item is None:
+                    continue
+                text = str(item).replace("＝", "=").strip().strip('"\'')
+                if not text:
+                    continue
+
+                server_key, umo = None, None
+                for sep in ("=", "->", "|"):
+                    if sep in text:
+                        server_key, umo = text.split(sep, 1)
+                        break
+                if server_key is None:
+                    if text.count(":") >= 2 and " " not in text:
+                        # 只配置了 UMO：作为所有服务器的默认目标
+                        server_key, umo = "*", text
+                    else:
+                        parts = text.rsplit(None, 1)
+                        if len(parts) == 2 and parts[1].count(":") >= 2:
+                            server_key, umo = parts[0], parts[1]
+
+                if server_key is None:
+                    continue
+                pairs.append((server_key, umo))
+
+        routes = []
+        for server_key, umo in pairs:
+            key = server_key.strip().strip('"\'').lower()
+            target = umo.strip().strip('"\'')
+            if key and target:
+                routes.append((key, target))
+        return routes
+
+    def _chat_targets_for(self, msg: dict, routes: list) -> list:
+        server_name = str(msg.get("instanceName") or "").strip().lower()
+        server_id = str(msg.get("instanceId") or "").strip().lower()
+        specific, wildcard = [], []
+        for key, umo in routes:
+            if key in ("*", "all", "全部", "所有"):
+                if umo not in wildcard:
+                    wildcard.append(umo)
+            elif (server_name and key == server_name) or (server_id and key == server_id):
+                if umo not in specific:
+                    specific.append(umo)
+        return specific or wildcard
+
+    async def _forward_chat_message(self, msg: dict, routes: list):
+        targets = self._chat_targets_for(msg, routes)
+        if not targets:
+            return
+        player = str(msg.get("player") or "")
+        content = str(msg.get("message") or "")
+        if not player or not content:
+            return
+        server = str(msg.get("instanceName") or "").strip()
+        if not server:
+            server = f"实例 {msg.get('instanceId', '')}".strip()
+        # 保留玩家昵称与对话内容原文，不做裁剪或改写
+        text = f"【{server}】<{player}> {content}"
+        for umo in targets:
+            try:
+                await self.context.send_message(umo, MessageChain().message(text))
+                self._chat_relay_stats["forwarded_to_group"] += 1
+            except Exception as ex:
+                logger.warning(f"[mslx] 转发玩家聊天到会话 {umo} 失败: {ex}")
+
+    async def _chat_relay_tick(self, state: dict, needs_baseline: bool) -> bool:
+        """执行一次聊天拉取与转发，返回下一次是否需要重新同步基线位置。"""
+        self._chat_relay_stats["last_poll_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        if needs_baseline:
+            data = await self._client.chat_events(0, 1)
+            state.clear()
+            state.update(
+                {
+                    "streamId": str(data.get("streamId") or ""),
+                    "lastId": int(data.get("currentId") or data.get("latestId") or 0),
+                }
+            )
+            await self._save_chat_cursor(state)
+            self._chat_relay_stats["last_fetch_count"] = 0
+            self._chat_relay_stats["last_chat_id"] = int(state["lastId"])
+            return False
+
+        routes = self._parse_chat_routes()
+        last_id = int(state.get("lastId") or 0)
+        data = await self._client.chat_events(last_id)
+        stream_id = str(data.get("streamId") or "")
+        if stream_id and stream_id != state.get("streamId"):
+            # 桥接/宿主重启后消息序号重新计数：从当前新流的开头重新拉取
+            state.clear()
+            state.update({"streamId": stream_id, "lastId": 0})
+            data = await self._client.chat_events(0)
+            stream_id = str(data.get("streamId") or stream_id)
+            state["streamId"] = stream_id
+
+        messages = data.get("messages") or []
+        if messages:
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                if routes:
+                    await self._forward_chat_message(msg, routes)
+                msg_id = int(msg.get("id") or 0)
+                if msg_id > int(state.get("lastId") or 0):
+                    state["lastId"] = msg_id
+            await self._save_chat_cursor(state)
+        self._chat_relay_stats["last_fetch_count"] = len(messages)
+        self._chat_relay_stats["last_chat_id"] = int(state.get("lastId") or 0)
+        return False
+
+    # ==================== 群聊 -> 游戏内 转发 ====================
+
+    def _server_keys_for_umo(self, umo: str) -> tuple:
+        """根据群聊 UMO 反查聊天路由：返回 (指定服务器键列表, 是否有通配符路由)。"""
+        specific, has_wildcard = [], False
+        for key, target in self._parse_chat_routes():
+            if target != umo:
+                continue
+            if key in ("*", "all", "全部", "所有"):
+                has_wildcard = True
+            elif key not in specific:
+                specific.append(key)
+        return specific, has_wildcard
+
+    async def _resolve_route_servers(self, keys: list, include_all_if_wildcard: bool = False) -> list:
+        servers = await self._client.list_servers()
+        if not servers:
+            return []
+
+        matched, seen = [], set()
+
+        def add(server: dict):
+            try:
+                sid = int(server.get("id"))
+            except (TypeError, ValueError):
+                return
+            if sid not in seen:
+                seen.add(sid)
+                matched.append(server)
+
+        for key in keys:
+            k = str(key or "").strip().lower()
+            if not k:
+                continue
+            if k.isdigit():
+                hit = [s for s in servers if str(s.get("id")) == k]
+                if hit:
+                    add(hit[0])
+                continue
+            exact = [s for s in servers if str(s.get("name") or "").lower() == k]
+            if len(exact) == 1:
+                add(exact[0])
+                continue
+            if len(exact) > 1:
+                logger.warning(f"[mslx] 聊天转发路由中的服务器名 '{key}' 匹配到多个实例，请改用实例 ID")
+                continue
+            fuzzy = [
+                s for s in servers
+                if k in str(s.get("name") or "").lower()
+                or any(k in str(tag).lower() for tag in (s.get("tags") or []))
+            ]
+            if len(fuzzy) == 1:
+                add(fuzzy[0])
+            elif len(fuzzy) > 1:
+                logger.warning(f"[mslx] 聊天转发路由中的服务器 '{key}' 匹配到多个实例，请改用实例 ID")
+
+        if matched:
+            return matched
+        if include_all_if_wildcard:
+            return list(servers)
+        return []
+
+    async def _relay_group_message_to_servers(self, event: AstrMessageEvent):
+        if not bool(self.config.get("enable_chat_relay", False)):
+            return
+
+        # 忽略机器人自己发送的消息
+        try:
+            if str(event.get_self_id()) == str(event.get_sender_id()):
+                return
+        except Exception:
+            pass
+        # 发给机器人的消息（@机器人、唤醒前缀、回复机器人）不转发到游戏内
+        if bool(getattr(event, "is_at_or_wake_command", False)):
+            return
+
+        content = str(getattr(event, "message_str", "") or "")
+        if not content.strip():
+            return
+        if content.lstrip().startswith("/"):
+            return
+
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        if not umo:
+            return
+        specific, has_wildcard = self._server_keys_for_umo(umo)
+        if not specific and not has_wildcard:
+            return
+
+        servers = await self._resolve_route_servers(specific, has_wildcard)
+        if not servers:
+            return
+
+        sender = ""
+        try:
+            sender = str(event.get_sender_name() or "").strip()
+        except Exception:
+            pass
+        if not sender:
+            try:
+                sender = str(event.get_sender_id() or "").strip()
+            except Exception:
+                pass
+        sender = " ".join(sender.split()) or "群友"
+
+        for server in servers:
+            sid = int(server.get("id"))
+            name = server.get("name") or sid
+            try:
+                await self._client.send_chat(sid, sender, content)
+                self._chat_relay_stats["forwarded_to_game"] += 1
+                self._chat_relay_stats["last_to_game_error"] = None
+            except BridgeError as e:
+                if e.status == 409:
+                    self._chat_relay_stats["last_to_game_error"] = f"实例 [{name}] 未运行"
+                    logger.debug(f"[mslx] 实例 [{name}] 未运行，群聊消息未转发到游戏内")
+                else:
+                    hint = (
+                        "（请确认 MSLX 端桥接插件已更新到 v1.3.0+ 并重启 MSLX）"
+                        if e.status in (404, 405)
+                        else ""
+                    )
+                    self._chat_relay_stats["last_to_game_error"] = f"{e}{hint}"
+                    logger.warning(f"[mslx] 转发群聊消息到实例 [{name}] 失败: {e}{hint}")
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    async def on_group_message_relay(self, event: AstrMessageEvent):
+        """群消息监听：受 enable_chat_relay 开关控制，将对应群聊的消息转发到游戏内聊天。"""
+        try:
+            await self._relay_group_message_to_servers(event)
+        except Exception as e:
+            self._chat_relay_stats["last_to_game_error"] = str(e)
+            logger.warning(f"[mslx] 处理群聊转发异常: {e}")
+
+    async def _chat_relay_loop(self):
+        """轮询 MSLX 玩家聊天并转发到对应群聊，由 enable_chat_relay 开关控制。"""
+        state = await self._load_chat_cursor()
+        needs_baseline = True
+        warned_no_routes = False
+        logger.info("[mslx] 玩家聊天转发循环已启动")
+        try:
+            while True:
+                interval = int(self.config.get("chat_relay_poll_interval_seconds", 3) or 3)
+                await asyncio.sleep(max(2, interval))
+                if not bool(self.config.get("enable_chat_relay", False)):
+                    # 关闭期间不转发，并在下次开启时从最新位置开始，避免补发关闭期间的旧消息
+                    needs_baseline = True
+                    continue
+
+                routes = self._parse_chat_routes()
+                if not routes:
+                    if not warned_no_routes:
+                        warned_no_routes = True
+                        logger.warning("[mslx] 已启用玩家聊天转发，但尚未配置聊天转发目标（chat_relay_routes）")
+                else:
+                    warned_no_routes = False
+
+                try:
+                    needs_baseline = await self._chat_relay_tick(state, needs_baseline)
+                    self._chat_relay_stats["last_poll_error"] = None
+                    self._chat_last_warned_error = None
+                except BridgeError as e:
+                    self._chat_relay_stats["last_poll_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    self._chat_relay_stats["last_poll_error"] = str(e)
+                    hint = (
+                        "（请确认 MSLX 端桥接插件已更新到 v1.2.0+ 并重启 MSLX）"
+                        if e.status in (404, 405)
+                        else ""
+                    )
+                    if self._chat_last_warned_error != str(e):
+                        self._chat_last_warned_error = str(e)
+                        logger.warning(f"[mslx] 拉取玩家聊天失败: {e}{hint}")
+                except Exception as e:
+                    self._chat_relay_stats["last_poll_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    self._chat_relay_stats["last_poll_error"] = str(e)
+                    if self._chat_last_warned_error != str(e):
+                        self._chat_last_warned_error = str(e)
+                        logger.warning(f"[mslx] 玩家聊天转发异常: {e}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"[mslx] 玩家聊天转发循环异常退出: {e}")
