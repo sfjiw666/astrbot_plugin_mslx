@@ -2,7 +2,7 @@
   "views": {
     "dashboard": {
       "title": "MSLX Server Manager",
-      "description": "Manage MSLX servers from the WebUI: view connection status, instances and tunnels, start/stop/restart instances, read console logs and send commands, and control forwarding in-game player chat to group chats."
+      "description": "Manage MSLX servers from the WebUI: view connection status, instances and tunnels, start/stop/restart instances, read console logs and send commands, control bidirectional chat relay, and let admins build with WorldEdit."
     }
   }
 }

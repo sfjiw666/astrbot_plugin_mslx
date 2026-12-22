@@ -31,6 +31,15 @@ from .mslx_client import (
     resolve_tunnel,
     server_address_lines,
 )
+from .worldedit import (
+    WORLDEDIT_HELP,
+    WorldEditError,
+    build_house_commands,
+    build_region_commands,
+    build_shape_commands,
+    format_worldedit_info,
+    format_worldedit_result,
+)
 
 PLUGIN_NAME = "astrbot_plugin_mslx"
 
@@ -50,6 +59,7 @@ HELP_TEXT = """🤖 MSLX 开服器联动（astrbot_plugin_mslx）
   /mslx create <名称>        创建新实例（管理员）
   /mslx umo                  查看当前会话 UMO（配置聊天转发路由用）
   /mslx chatstatus           查看聊天双向转发状态与诊断信息
+  /mslx we ...               创世神（WorldEdit）建筑操作（仅管理员，/mslx we help 查看用法）
 
 玩家聊天转发：在 WebUI 插件配置中开启「启用玩家聊天转发」并配置「聊天转发目标」后，
 服务器内玩家的聊天（<玩家昵称> 对话内容）会实时转发到对应群聊；
@@ -61,7 +71,7 @@ HELP_TEXT = """🤖 MSLX 开服器联动（astrbot_plugin_mslx）
   （自然语言理解需要在 WebUI 配置好大语言模型提供商）"""
 
 
-@register("astrbot_plugin_mslx", "astrbot-mslx", "与 MSLX 开服器联动，自然语言远程管理服务器。", "v1.3.1")
+@register("astrbot_plugin_mslx", "astrbot-mslx", "与 MSLX 开服器联动，自然语言远程管理服务器。", "v1.4.0")
 class MslxPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -636,6 +646,198 @@ class MslxPlugin(Star):
         except Exception as e:
             yield event.plain_result(self._err_text(e))
 
+    # ==================== 创世神（WorldEdit）建筑联动 ====================
+
+    def _worldedit_limits(self) -> tuple:
+        def _int(key: str, default: int, lo: int, hi: int) -> int:
+            try:
+                value = int(self.config.get(key, default) or default)
+            except (TypeError, ValueError):
+                value = default
+            return max(lo, min(value, hi))
+
+        max_blocks = _int("worldedit_max_blocks", 100000, 100, 5_000_000)
+        max_radius = _int("worldedit_max_radius", 64, 1, 512)
+        world = str(self.config.get("worldedit_world", "") or "").strip()
+        return max_blocks, max_radius, world
+
+    def _worldedit_denied(self, event: AstrMessageEvent) -> str | None:
+        """创世神操作权限检查：必须开启功能、会话允许，且发送者在管理员列表中。"""
+        if not bool(self.config.get("enable_worldedit", True)):
+            return (
+                "创世神（WorldEdit）建筑联动未启用："
+                "请管理员在插件配置中开启「启用创世神（WorldEdit）建筑联动」。"
+            )
+        if not self._session_allowed(event):
+            return "当前会话未开放 MSLX 管理功能。"
+        admins = [str(a).strip() for a in (self.config.get("admin_ids") or []) if str(a).strip()]
+        if not admins:
+            return (
+                "权限不足：创世神建筑操作仅限管理员。"
+                "请先在插件配置「管理员用户 ID 列表」中添加管理员用户 ID"
+                "（未配置管理员时该功能对所有人禁用）。"
+            )
+        if str(event.get_sender_id()) not in admins:
+            return "权限不足：创世神建筑操作仅限管理员，你的用户 ID 不在管理员列表中。"
+        return None
+
+    async def _worldedit_exec(self, server_name: str, commands: list, wait_ms: int = 400) -> str:
+        server = await resolve_server(self._client, server_name)
+        _, _, world = self._worldedit_limits()
+        data = await self._client.worldedit_exec(
+            int(server["id"]),
+            commands,
+            world=world,
+            delay_ms=100,
+            wait_ms=max(50, int(wait_ms)),
+        )
+        return format_worldedit_result(server, data)
+
+    async def _we_dispatch(self, tokens: list) -> str:
+        if not tokens or tokens[0].lower() in ("help", "帮助"):
+            return WORLDEDIT_HELP
+        sub = tokens[0].lower()
+        args = tokens[1:]
+        max_blocks, max_radius, _world = self._worldedit_limits()
+
+        if sub == "status":
+            if not args:
+                raise WorldEditError("用法：/mslx we status <服务器>")
+            server = await resolve_server(self._client, args[0])
+            info = await self._client.worldedit_info(int(server["id"]))
+            return format_worldedit_info(server, info)
+
+        if not args:
+            raise WorldEditError(f"/mslx we {sub} 缺少服务器名称，发送 /mslx we help 查看用法")
+        server_name = args[0]
+
+        if sub in ("set", "walls", "faces", "overlay"):
+            if len(args) < 4:
+                raise WorldEditError(f"用法：/mslx we {sub} <服务器> <角1> <角2> <方块>")
+            commands, wait_ms = build_region_commands(
+                sub, pos1=args[1], pos2=args[2], blocks="".join(args[3:]), max_blocks=max_blocks
+            )
+        elif sub == "hollow":
+            if len(args) < 3:
+                raise WorldEditError("用法：/mslx we hollow <服务器> <角1> <角2>")
+            commands, wait_ms = build_region_commands("hollow", pos1=args[1], pos2=args[2], max_blocks=max_blocks)
+        elif sub == "replace":
+            if len(args) < 5:
+                raise WorldEditError("用法：/mslx we replace <服务器> <角1> <角2> <原方块> <新方块>")
+            commands, wait_ms = build_region_commands(
+                "replace",
+                pos1=args[1],
+                pos2=args[2],
+                replace_from=args[3],
+                blocks=args[4],
+                max_blocks=max_blocks,
+            )
+        elif sub in ("copy", "cut"):
+            if len(args) < 3:
+                raise WorldEditError(f"用法：/mslx we {sub} <服务器> <角1> <角2>")
+            commands, wait_ms = build_region_commands(sub, pos1=args[1], pos2=args[2], max_blocks=max_blocks)
+        elif sub == "paste":
+            rest = args[1:]
+            ignore_air = False
+            if rest and rest[-1].lower() == "-a":
+                ignore_air = True
+                rest = rest[:-1]
+            if not rest:
+                raise WorldEditError("用法：/mslx we paste <服务器> <目标坐标> [-a]")
+            commands, wait_ms = build_region_commands("paste", target=rest[0], ignore_air=ignore_air)
+        elif sub == "save":
+            if len(args) < 4:
+                raise WorldEditError("用法：/mslx we save <服务器> <角1> <角2> <原理图名>")
+            commands, wait_ms = build_region_commands(
+                "save", pos1=args[1], pos2=args[2], schematic=args[3], max_blocks=max_blocks
+            )
+        elif sub == "load":
+            if len(args) < 2:
+                raise WorldEditError("用法：/mslx we load <服务器> <原理图名>")
+            commands, wait_ms = build_region_commands("load", schematic=args[1])
+        elif sub in ("undo", "redo"):
+            times = args[1] if len(args) > 1 else 1
+            commands, wait_ms = build_region_commands(sub, times=times)
+        elif sub == "run":
+            if len(args) < 2:
+                raise WorldEditError("用法：/mslx we run <服务器> <//命令...>")
+            commands, wait_ms = build_region_commands("run", command=" ".join(args[1:]))
+        elif sub in ("sphere", "hsphere"):
+            if len(args) < 4:
+                raise WorldEditError(f"用法：/mslx we {sub} <服务器> <中心> <半径> <方块>")
+            commands, wait_ms = build_shape_commands(
+                sub,
+                blocks="".join(args[3:]),
+                center=args[1],
+                radius=args[2],
+                max_radius=max_radius,
+            )
+        elif sub in ("cyl", "hcyl", "cone"):
+            if len(args) < 5:
+                raise WorldEditError(f"用法：/mslx we {sub} <服务器> <中心> <半径> <高度> <方块>")
+            commands, wait_ms = build_shape_commands(
+                sub,
+                blocks="".join(args[4:]),
+                center=args[1],
+                radius=args[2],
+                height=args[3],
+                max_radius=max_radius,
+            )
+        elif sub in ("pyramid", "hpyramid"):
+            if len(args) < 4:
+                raise WorldEditError(f"用法：/mslx we {sub} <服务器> <中心> <底边尺寸> <方块>")
+            commands, wait_ms = build_shape_commands(
+                sub,
+                blocks="".join(args[3:]),
+                center=args[1],
+                radius=args[2],
+                max_radius=max_radius,
+            )
+        elif sub == "house":
+            if len(args) < 4:
+                raise WorldEditError(
+                    "用法：/mslx we house <服务器> <角1> <角2> <墙方块> [屋顶方块] [地板方块] [门方向]"
+                )
+            roof = args[4] if len(args) > 4 else ""
+            floor = args[5] if len(args) > 5 else ""
+            door = args[6] if len(args) > 6 else "auto"
+            commands, wait_ms = build_house_commands(
+                corner1=args[1],
+                corner2=args[2],
+                wall_blocks=args[3],
+                roof_blocks=roof,
+                floor_blocks=floor,
+                door_side=door,
+                max_blocks=max_blocks,
+            )
+        else:
+            return f"未知操作：{sub}\n\n{WORLDEDIT_HELP}"
+
+        return await self._worldedit_exec(server_name, commands, wait_ms=wait_ms)
+
+    @mslx.command("we", alias={"创世神", "worldedit"})
+    async def mslx_we(self, event: AstrMessageEvent):
+        """创世神（WorldEdit）建筑操作（仅管理员，/mslx we help 查看用法）"""
+        if self._cmd_guard(event):
+            return
+        denied = self._worldedit_denied(event)
+        if denied:
+            yield event.plain_result(denied)
+            return
+
+        text = event.message_str.strip().lstrip("/")
+        tokens = text.split()
+        if tokens and tokens[0].lower() == "mslx":
+            tokens = tokens[1:]
+        if tokens and tokens[0].lower() in ("we", "创世神", "worldedit"):
+            tokens = tokens[1:]
+        try:
+            yield event.plain_result(await self._we_dispatch(tokens))
+        except WorldEditError as e:
+            yield event.plain_result(f"❌ 参数错误：{e}")
+        except Exception as e:
+            yield event.plain_result(self._err_text(e))
+
     # ==================== 自然语言 LLM 工具 ====================
     # 注意：以下方法必须 return/yield 字符串（工具数据会回传给 LLM，由 LLM 结合用户原话组织回答）；
     # 不要 yield event.plain_result()，否则 AstrBot 会把固定文案直接发给用户，LLM 拿不到数据。
@@ -898,6 +1100,167 @@ class MslxPlugin(Star):
                 return format_tunnel(tunnel)
             tunnels = await self._client.list_tunnels()
             return format_tunnels(tunnels)
+        except Exception as e:
+            return self._tool_err_text(e)
+
+    # ==================== 创世神（WorldEdit）LLM 工具（仅管理员） ====================
+
+    @filter.llm_tool(name="mslx_worldedit_region")
+    async def tool_worldedit_region(
+        self,
+        event: AstrMessageEvent,
+        server_name: str,
+        action: str,
+        pos1: str = "",
+        pos2: str = "",
+        blocks: str = "",
+        replace_from: str = "",
+        target: str = "",
+        schematic: str = "",
+        times: float = 1,
+        ignore_air: bool = False,
+        command: str = "",
+    ) -> str:
+        """使用创世神（WorldEdit/FAWE）插件对 Minecraft 服务器执行区域建筑操作（仅管理员可用）。
+        action 说明：
+        - set：把选区 pos1~pos2 填充为 blocks 方块；walls：选区四周生成垂直墙壁；faces：选区六面生成外壳；hollow：选区内部挖空；overlay：选区顶层覆盖为 blocks
+        - replace：把选区内 replace_from 方块替换为 blocks
+        - copy/cut：复制/剪切选区到剪贴板（后续可 paste）
+        - paste：把剪贴板粘贴到 target 坐标（target 不填则用 pos1），ignore_air=true 时跳过空气
+        - save：复制选区并保存为原理图 schematic（用于之后加载建筑）；load：加载原理图 schematic 到剪贴板
+        - undo/redo：撤销/重做 times 次
+        - run：直接执行一条 WorldEdit 命令 command（必须以 // 开头）
+        - status：查询服务器默认世界与创世神插件检测状态（不需要坐标）
+        所有坐标使用绝对整数坐标 "x,y,z"，例如 "100,64,100"；对应服务器必须正在运行。
+        工具返回执行结果与控制台输出，请根据日志判断是否成功并用自然语言告知用户，失败时说明原因；不要编造执行结果。
+
+        Args:
+            server_name(string): 服务器实例名称（支持名称、ID、标签模糊匹配）
+            action(string): 操作：set/replace/walls/faces/hollow/overlay/copy/cut/paste/save/load/undo/redo/run/status
+            pos1(string): 选区第一个角坐标 x,y,z；paste 时可作为目标坐标
+            pos2(string): 选区第二个角坐标 x,y,z
+            blocks(string): 方块或方块图案，例如 stone、oak_planks、50%stone,50%mossy_cobblestone、oak_stairs[facing=north]
+            replace_from(string): replace 操作要被替换的原方块/图案，例如 grass_block
+            target(string): paste 操作的目标坐标 x,y,z（不填则使用 pos1）
+            schematic(string): save/load 操作的原理图名称（不含路径），例如 my_house
+            times(number): undo/redo 的次数，默认 1，最大 50
+            ignore_air(boolean): paste 时是否跳过空气方块，默认 false
+            command(string): run 操作要执行的命令（必须以 // 开头），高级用法
+        """
+        denied = self._worldedit_denied(event)
+        if denied:
+            return denied
+        try:
+            if str(action or "").strip().lower() == "status":
+                server = await resolve_server(self._client, server_name)
+                info = await self._client.worldedit_info(int(server["id"]))
+                return format_worldedit_info(server, info)
+            max_blocks, _, _ = self._worldedit_limits()
+            commands, wait_ms = build_region_commands(
+                action,
+                pos1=pos1,
+                pos2=pos2,
+                blocks=blocks,
+                replace_from=replace_from,
+                target=target,
+                schematic=schematic,
+                times=times,
+                ignore_air=bool(ignore_air),
+                command=command,
+                max_blocks=max_blocks,
+            )
+            return await self._worldedit_exec(server_name, commands, wait_ms=wait_ms)
+        except WorldEditError as e:
+            return f"参数错误：{e}"
+        except Exception as e:
+            return self._tool_err_text(e)
+
+    @filter.llm_tool(name="mslx_worldedit_shape")
+    async def tool_worldedit_shape(
+        self,
+        event: AstrMessageEvent,
+        server_name: str,
+        shape: str,
+        blocks: str,
+        center: str,
+        radius: str = "",
+        height: float = 1,
+    ) -> str:
+        """使用创世神（WorldEdit/FAWE）插件在指定中心点生成几何形状建筑（仅管理员可用）。
+        shape 可选：sphere（实心球）、hsphere（空心球）、cyl（实心圆柱）、hcyl（空心圆柱）、pyramid（实心金字塔/屋顶）、hpyramid（空心金字塔）、cone（实心圆锥）。
+        中心坐标为底/中心坐标，坐标格式 "x,y,z"（绝对整数坐标）；圆柱/圆锥可用 height 指定高度，radius 填半径（圆柱/圆锥可为 "半径1,半径2" 表示椭圆）。
+        对应服务器必须正在运行。工具返回执行结果与控制台输出，请根据日志用自然语言告知用户。
+
+        Args:
+            server_name(string): 服务器实例名称（支持名称、ID、标签模糊匹配）
+            shape(string): 形状：sphere/hsphere/cyl/hcyl/pyramid/hpyramid/cone
+            blocks(string): 方块或方块图案，例如 stone_bricks、glass、oak_planks
+            center(string): 中心/底部中心坐标 x,y,z，例如 "100,64,100"
+            radius(string): 球/圆柱/圆锥的半径，或金字塔的底边尺寸；圆柱/圆锥可填 "10,8"
+            height(number): 圆柱/圆锥高度，默认 1，最大 256
+        """
+        denied = self._worldedit_denied(event)
+        if denied:
+            return denied
+        try:
+            _, max_radius, _ = self._worldedit_limits()
+            commands, wait_ms = build_shape_commands(
+                shape,
+                blocks=blocks,
+                center=center,
+                radius=radius,
+                height=height,
+                max_radius=max_radius,
+            )
+            return await self._worldedit_exec(server_name, commands, wait_ms=wait_ms)
+        except WorldEditError as e:
+            return f"参数错误：{e}"
+        except Exception as e:
+            return self._tool_err_text(e)
+
+    @filter.llm_tool(name="mslx_worldedit_house")
+    async def tool_worldedit_house(
+        self,
+        event: AstrMessageEvent,
+        server_name: str,
+        corner1: str,
+        corner2: str,
+        wall_blocks: str,
+        roof_blocks: str = "",
+        floor_blocks: str = "",
+        door_side: str = "auto",
+    ) -> str:
+        """使用创世神（WorldEdit/FAWE）插件快速建造一座简易小屋（仅管理员可用）。
+        corner1/corner2 为房屋外框的两个对角坐标（corner1 的 y 为地板层，corner2 的 y 为墙顶高度，至少比 corner1 高 2 格）；
+        会生成四周墙壁、地板、平屋顶，并在指定侧墙中间留出 1x2 门洞。坐标格式 "x,y,z"（绝对整数坐标），底面至少 3x3。
+        对应服务器必须正在运行。工具返回执行结果与控制台输出，请根据日志用自然语言告知用户。
+
+        Args:
+            server_name(string): 服务器实例名称（支持名称、ID、标签模糊匹配）
+            corner1(string): 房屋外框第一个角坐标 x,y,z（y 为地板层），例如 "100,64,100"
+            corner2(string): 房屋外框对角坐标 x,y,z（y 为墙顶高度），例如 "110,70,110"
+            wall_blocks(string): 墙体方块，例如 oak_planks、stone_bricks
+            roof_blocks(string): 屋顶方块（留空则与墙体相同）
+            floor_blocks(string): 地板方块（留空则与墙体相同）
+            door_side(string): 门洞所在墙面方向：north/south/east/west/auto（默认 auto = south/+z 面）
+        """
+        denied = self._worldedit_denied(event)
+        if denied:
+            return denied
+        try:
+            max_blocks, _, _ = self._worldedit_limits()
+            commands, wait_ms = build_house_commands(
+                corner1=corner1,
+                corner2=corner2,
+                wall_blocks=wall_blocks,
+                roof_blocks=roof_blocks,
+                floor_blocks=floor_blocks,
+                door_side=door_side,
+                max_blocks=max_blocks,
+            )
+            return await self._worldedit_exec(server_name, commands, wait_ms=wait_ms)
+        except WorldEditError as e:
+            return f"参数错误：{e}"
         except Exception as e:
             return self._tool_err_text(e)
 

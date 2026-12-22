@@ -73,5 +73,31 @@
     "hint": "轮询 MSLX 玩家聊天消息的间隔，越小转发越及时；建议 2-5 秒。",
     "default": 3,
     "slider": { "min": 2, "max": 60, "step": 1 }
+  },
+  "enable_worldedit": {
+    "description": "启用创世神（WorldEdit）建筑联动",
+    "type": "bool",
+    "hint": "允许管理员通过自然语言或 /mslx we 指令联动服务器上的创世神（WorldEdit/FAWE）插件造建筑：选区填充/替换/墙壁、球体/圆柱/金字塔形状、简易小屋、复制粘贴、原理图保存/加载、撤销重做等。此功能严格要求在「管理员用户 ID 列表」中配置的管理员才能使用（未配置管理员时对所有人禁用）。",
+    "default": true
+  },
+  "worldedit_world": {
+    "description": "创世神默认世界名",
+    "type": "string",
+    "hint": "留空自动读取实例 server.properties 中的 level-name（通常为 world）；多世界服务器可填写目标世界名称（如 world_nether）。",
+    "default": ""
+  },
+  "worldedit_max_blocks": {
+    "description": "创世神单次选区操作最大方块数",
+    "type": "int",
+    "hint": "防止误操作修改过大区域；超过该体积的选区/房屋会被拒绝。",
+    "default": 100000,
+    "slider": { "min": 1000, "max": 1000000, "step": 1000 }
+  },
+  "worldedit_max_radius": {
+    "description": "创世神形状最大半径/尺寸",
+    "type": "int",
+    "hint": "限制 //sphere、//cyl、//pyramid 等形状生成的最大半径或底边尺寸。",
+    "default": 64,
+    "slider": { "min": 1, "max": 256, "step": 1 }
   }
 }

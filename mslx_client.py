@@ -197,6 +197,36 @@ class MslxClient:
         )
         return body.get("message") or "群聊消息已发送到服务器"
 
+    async def worldedit_info(self, server_id: int) -> dict:
+        data = (
+            await self.get(
+                f"/api/plugin/mslx-plugin-astrbot-bridge/bridge/servers/{int(server_id)}/worldedit"
+            )
+        ).get("data")
+        return data or {}
+
+    async def worldedit_exec(
+        self,
+        server_id: int,
+        commands: list,
+        world: str = "",
+        delay_ms: int = 100,
+        wait_ms: int = 400,
+    ) -> dict:
+        payload: dict[str, Any] = {
+            "commands": [str(c) for c in commands],
+            "delay_ms": int(delay_ms),
+            "wait_ms": int(wait_ms),
+        }
+        if world:
+            payload["world"] = str(world)
+        body = await self.post(
+            f"/api/plugin/mslx-plugin-astrbot-bridge/bridge/servers/{int(server_id)}/worldedit/exec",
+            payload,
+            extra_timeout=15,
+        )
+        return body.get("data") or {}
+
     async def list_tunnels(self) -> list:
         data = (await self.get("/api/plugin/mslx-plugin-astrbot-bridge/bridge/tunnels")).get("data")
         return data if isinstance(data, list) else []
